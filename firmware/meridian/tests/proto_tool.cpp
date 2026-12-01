@@ -4,9 +4,11 @@
 //   proto_tool command <hex>     -> decoded fields
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include "meridian_protocol.h"
+#include "geo.h"
 
 static void hex(const char* name, const uint8_t* b, size_t n) {
     std::printf("%s ", name);
@@ -47,6 +49,12 @@ int main(int argc, char** argv) {
         auto v = unhex(argv[2]); meridian::Command c;
         if (!meridian::decode_command(v.data(), v.size(), c)) { std::printf("invalid\n"); return 0; }
         std::printf("%u %.3f %u\n", c.cmd, c.f, c.u);
+        return 0;
+    }
+    if (argc >= 8 && !std::strcmp(argv[1], "locate")) {   // lat lon alt range incline bearing
+        const geo::Point p = geo::locate(geo::Point{std::atof(argv[2]), std::atof(argv[3]), std::atof(argv[4])},
+                                         std::atof(argv[5]), std::atof(argv[6]), std::atof(argv[7]));
+        std::printf("%.9f %.9f %.4f\n", p.lat_deg, p.lon_deg, p.alt_m);
         return 0;
     }
     return 2;

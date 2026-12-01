@@ -238,6 +238,21 @@ int main() {
     g_pin_input[BTN_MODE] = LOW; spin(100); g_pin_input[BTN_MODE] = HIGH; spin(300);
     check(page == 1 && targets[1].flags == 0, "MODE again (same range) goes to the targets page, no second save");
     check(screenLine(30).rfind("A 846 m +3.0", 0) == 0 && screenLine(86) == "B --", "targets page lists A 846 m +3.0 and B empty");
+    check(screenLine(52) == "   0.0 U5.0 846m", "targets page steers back to A: raise 5 deg (rifle dropped after the shot)");
+    setQuat(qaxis(1, 0, 0, 5)); spin(400);
+    check(screenLine(52) == "  ON  846m", "back on A's angles the cue says ON");
+    {   // Steer back after moving: the shooter walks about 100 m east and the GPS follows.
+        std::string gga = "GNGGA,010300.00,4530.0000,N,11144.9232,W,1,09,0.80,1500.0,M,0,M,,";
+        uint8_t x = 0; for (char ch : gga) x ^= (uint8_t)ch;
+        char t[8]; std::snprintf(t, sizeof t, "*%02X\r\n", x); g_gps_text += "$" + gga + t;
+        spin(1500);
+        const geo::Steer st = targetSteer(0);
+        char want[28]; steerText(st, want, sizeof want);
+        const bool changed = std::fabs(st.range_m - 845.6) > 40 || std::fabs(st.turn_deg) > 4;   // A's bearing decides which
+        check(st.from_gps && std::fabs(st.moved_m - 100) < 2 && changed && screenLine(52) == want,
+              "after walking 100 m east the cue is worked out from the new GPS position", st.moved_m, 100);
+    }
+    setQuat(qaxis(1, 0, 0, 0)); spin(400);
     g_pin_input[BTN_MODE] = LOW; spin(100); g_pin_input[BTN_MODE] = HIGH; spin(300);
     g_pin_input[BTN_MODE] = LOW; spin(100); g_pin_input[BTN_MODE] = HIGH; spin(300);
     check(page == 0, "MODE cycles shooting -> targets -> sensors -> shooting");

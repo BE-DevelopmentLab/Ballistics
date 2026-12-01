@@ -7,10 +7,12 @@ not "the board".
 
 ## Current state: read this first
 
-- **Written 2026-11-15 before any Meridian parts arrived. Nothing here has run on hardware.** It has not been built
-  with PlatformIO either (the cloud session could not download the toolchain). First job on the laptop: `pio run`.
-- `./run_tests.sh` builds and runs the PC tests (180 checks: packets, laser frames, GPS sentences, rifle angles,
-  screen text, the whole firmware loop against stub hardware, and the Python client against the C++ packets).
+- **Written 2026-11-15 before the parts arrived.** 2026-11-20: builds with PlatformIO on the laptop (RAM 23%, flash
+  50%), flashed to Brad's Feather (COM18; the 1200 bps auto-reset fails, so hold BOOT and tap RESET before an upload),
+  phone app connected, BNO085 read and signs checked. BME280, GPS, screen and laser not tried yet (not bought yet).
+- `./run_tests.sh` builds and runs the PC tests (200 checks: packets, laser frames, GPS sentences, rifle angles,
+  screen text, target location, the whole firmware loop against stub hardware, and the Python client against the
+  C++ packets and target math).
   It must stay green after any change.
 - **Laser protocol checked against ERDI's LRF0306C manual** (`../LRF0306C.pdf`, 2026-11-15): 115200 8N1, frames
   `EE 16 len 03 cmd params sum`, single range 0x02, continuous 0x04, stop 0x05, first/last target 0x03, error 0x06.
@@ -87,7 +89,8 @@ Pages (MODE cycles them): 1 shooting, 2 saved targets, 3 setup.
 Page 1 (shooting): source (SPOTTER / MERIDIAN / NO SOLUTION) and units, battery and links, elevation and windage in
 big text, range (or RANGING / NO TARGET / LASER FAULT), lead or hit chance, a cant bar (red past 1 degree), pitch and
 bearing, the spotter's message. The message line also shows Meridian's own notes: "MODE: SAVE AS A" after a
-range, "SAVED A 846 m", and "SLEEP IN 30s". Page 2 lists targets A, B, C. Page 3 (setup): sensors, GPS, laser,
+range, "SAVED A 846 m", and "SLEEP IN 30s". Page 2 lists targets A, B, C with a steering cue each
+(see "Target location and steering"). Page 3 (setup): sensors, GPS, laser,
 calibration. With no spotter, Meridian solves
 for itself once the phone app has sent the rifle profile: laser range, BNO085 angles, GPS latitude, Solstice wind,
 and the wind direction and spin/Coriolis/jump switches from the app's last request.
@@ -101,6 +104,24 @@ and the wind direction and spin/Coriolis/jump switches from the app's last reque
   into the same deep sleep as a manual sleep, and MODE wakes it. Use = any button, a laser range, any write from the
   phone or spotter, or moving the rifle more than 2 degrees, so it won't sleep while you are aiming. It never sleeps
   while charging or in continuous ranging. The screen warns for the last 30 s. Not exposed in STATUS (no spare byte).
+
+## Target location and steering (added 2026-12-01, like Garmin's Xero L60i "laser locate" and "visual recall")
+
+- `core/geo.h`: `locate()` turns the shooter's GPS position plus a target's slant range, incline and true bearing into
+  the target's latitude, longitude and height (the laser as a straight line through earth-centred coordinates: exact
+  on WGS84, curvature included, refraction ignored). `aim()` is the reverse. `steer()` gives the turn and tilt from
+  where the rifle points now to a saved target. Accuracy is set by the sensors: 1 degree of compass error is 14 m
+  sideways at 800 m; GPS is about 3 m.
+- Targets page: each saved target shows `A 846 m +3.0 271T` (range, incline, bearing, T = true / M = magnetic) and a
+  cue under it, updated 4 times a second: `  R8.2 U1.0 640m` = turn right 8.2 degrees, raise 1.0, now 640 m away;
+  green `  ON  640m` when within 1 degree both ways. With GPS at the shot and now, the cue is worked out from
+  positions, so it stays right after the shooter moves; without GPS it uses the saved angles (shooter must not move).
+- The shooter's altitude at each shot is kept in NVS (`tz`), not in the TARGET packet (no room). The serial log
+  prints each saved target's position. For a true map position the bearing must be true north (set declination).
+- Python: `locate()`, `aim()` and `target_location(target, shooter_alt_m)` in `tools/meridian_client.py` (the brain
+  uses the altitude from the POSITION packet); `targets` prints each target's position. No packet changed.
+- Next, on the brain once the Jetson is set up: offline topo map with the shooter, targets and bearing lines, and
+  terrain-based range estimates (line of sight against USGS elevation data) beyond laser range.
 
 ## Bring-up plan (when the parts arrive)
 

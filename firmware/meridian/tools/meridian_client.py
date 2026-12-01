@@ -19,6 +19,7 @@ Bench use (needs `pip install bleak`):
 """
 import argparse
 import asyncio
+import math
 import struct
 import sys
 
@@ -75,6 +76,61 @@ def unpack_target(b):
     return dict(slot="ABC"[slot] if slot < 3 else slot, saved=bool(flags & 1), true_north=bool(flags & 2),
                 gps=bool(flags & 4), imu=bool(flags & 8), range_m=rng / 10, incline_deg=inc / 100, bearing_deg=brg / 100,
                 lat_deg=lat / 1e7, lon_deg=lon / 1e7, utc=utc)
+
+
+# ---- Target location (mirrors core/geo.h; tests/test_protocol.py checks it against the C++) -------------------
+_A, _E2 = 6378137.0, 6.69437999014e-3
+
+
+def _to_ecef(lat, lon, alt):
+    la, lo = math.radians(lat), math.radians(lon)
+    n = _A / math.sqrt(1 - _E2 * math.sin(la) ** 2)
+    return ((n + alt) * math.cos(la) * math.cos(lo), (n + alt) * math.cos(la) * math.sin(lo), (n * (1 - _E2) + alt) * math.sin(la))
+
+
+def _from_ecef(x, y, z):
+    p = math.hypot(x, y)
+    lat, n, alt = math.atan2(z, p * (1 - _E2)), _A, 0.0
+    for _ in range(5):
+        n = _A / math.sqrt(1 - _E2 * math.sin(lat) ** 2)
+        alt = p / math.cos(lat) - n
+        lat = math.atan2(z, p * (1 - _E2 * n / (n + alt)))
+    return math.degrees(lat), math.degrees(math.atan2(y, x)), alt
+
+
+def locate(lat, lon, alt, range_m, incline_deg, bearing_deg):
+    """Where a laser shot landed: (lat, lon, alt). bearing_deg from true north, incline + up, range line of sight."""
+    la, lo = math.radians(lat), math.radians(lon)
+    h = range_m * math.cos(math.radians(incline_deg))
+    e, n = h * math.sin(math.radians(bearing_deg)), h * math.cos(math.radians(bearing_deg))
+    u = range_m * math.sin(math.radians(incline_deg))
+    x, y, z = _to_ecef(lat, lon, alt)
+    return _from_ecef(x - math.sin(lo) * e - math.sin(la) * math.cos(lo) * n + math.cos(la) * math.cos(lo) * u,
+                      y + math.cos(lo) * e - math.sin(la) * math.sin(lo) * n + math.cos(la) * math.sin(lo) * u,
+                      z + math.cos(la) * n + math.sin(la) * u)
+
+
+def aim(frm, to):
+    """Bearing (true), incline and line-of-sight range from point frm to point to, each (lat, lon, alt)."""
+    a, b = _to_ecef(*frm), _to_ecef(*to)
+    dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    la, lo = math.radians(frm[0]), math.radians(frm[1])
+    e = -math.sin(lo) * dx + math.cos(lo) * dy
+    n = -math.sin(la) * math.cos(lo) * dx - math.sin(la) * math.sin(lo) * dy + math.cos(la) * dz
+    u = math.cos(la) * math.cos(lo) * dx + math.cos(la) * math.sin(lo) * dy + math.sin(la) * dz
+    h = math.hypot(e, n)
+    return dict(bearing_deg=math.degrees(math.atan2(e, n)) % 360 if h else 0.0, incline_deg=math.degrees(math.atan2(u, h)),
+                range_m=math.sqrt(e * e + n * n + u * u), horizontal_m=h)
+
+
+def target_location(t, shooter_alt_m):
+    """Map position of a saved target (from unpack_target). The TARGET packet has no altitude, so pass the shooter's
+    altitude from the POSITION packet. Returns None without GPS or angles. Bearings saved without declination
+    (true_north False) are magnetic, so the position is off by the declination."""
+    if not (t["saved"] and t["gps"] and t["imu"]):
+        return None
+    lat, lon, alt = locate(t["lat_deg"], t["lon_deg"], shooter_alt_m, t["range_m"], t["incline_deg"], t["bearing_deg"])
+    return dict(lat_deg=lat, lon_deg=lon, alt_m=alt, true_north=t["true_north"])
 
 
 def _slot(v):
@@ -158,8 +214,13 @@ async def main_async(a):
             await c.start_notify(TARGET, lambda _, b: got.append(unpack_target(b)))
             await c.write_gatt_char(COMMAND, pack_command("send_targets"), response=True)
             await asyncio.sleep(1.0)
+            pos = unpack_position(await c.read_gatt_char(POSITION))
             for t in got:
                 print(t)
+                loc = target_location(t, pos["alt_m"])
+                if loc:
+                    print(f"  {t['slot']} is at {loc['lat_deg']:.6f}, {loc['lon_deg']:.6f}, {loc['alt_m']:.0f} m"
+                          + ("" if loc["true_north"] else " (magnetic bearing: set declination for a true position)"))
             return
         if a.cmd == "correct":
             await c.write_gatt_char(CORRECTION, pack_correction(a.elev, a.wind, range_m=a.range, hit_pct=a.hit, seq=a.seq), response=True)

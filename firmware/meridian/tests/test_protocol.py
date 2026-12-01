@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Checks tools/meridian_client.py against core/meridian_protocol.h byte for byte, via tests/proto_tool."""
+import math
 import os
 import subprocess
 import sys
@@ -64,5 +65,18 @@ try:
     check(False, "message: too long rejected")
 except ValueError:
     check(True, "message: too long rejected")
+for args in [(45.5, -111.75, 1500, 845.6, 3.05, 271.43), (-33.9, 151.2, 20, 2775, -4.5, 200), (64.8, -147.7, 150, 1200, 0, 359.9)]:
+    cpp = [float(v) for v in run("locate", *[str(a) for a in args]).split()]
+    py = mc.locate(*args)
+    err = math.hypot((py[0] - cpp[0]) * 111000, (py[1] - cpp[1]) * 111000 * math.cos(math.radians(args[0])))
+    check(err < 0.001 and abs(py[2] - cpp[2]) < 0.001, f"locate: Python matches C++ at {args[0]}, {args[1]} ({args[3]} m)")
+lat, lon, alt = mc.locate(45.5, -111.75, 1500, 845.6, 3.05, 271.43)
+r = mc.aim((45.5, -111.75, 1500), (lat, lon, alt))
+check(abs(r["range_m"] - 845.6) < 0.01 and abs(r["incline_deg"] - 3.05) < 0.001 and abs(r["bearing_deg"] - 271.43) < 0.001,
+      "aim: reverses locate")
+tg = mc.unpack_target(bytes.fromhex(enc["target"]))
+loc = mc.target_location(tg, 1500)
+check(loc is not None and loc["true_north"] and abs(loc["lon_deg"] - (-111.75)) > 0.005, "target_location: from a TARGET packet")
+check(mc.target_location(dict(tg, gps=False), 1500) is None, "target_location: none without GPS")
 print(f"protocol C++ <-> Python: {passes} passed, {fails} failed")
 sys.exit(1 if fails else 0)

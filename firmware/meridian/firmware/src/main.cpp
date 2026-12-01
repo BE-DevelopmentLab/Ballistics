@@ -40,6 +40,7 @@
 #include "nmea.h"
 #include "orientation.h"
 #include "screen.h"
+#include "geo.h"               // target location and steering cues
 
 // ---- Hardware settings (check against the wiring) ----------------------------------------------------
 #define BLE_NAME "Meridian"
@@ -186,6 +187,7 @@ static uint8_t lastCmdResult = 0;
 // Saved targets A, B, C (kept through power-off).
 static meridian::Target targets[meridian::kMaxTargets];
 static uint8_t nextTargetSlot = 0;
+static float targetAlt[meridian::kMaxTargets] = {NAN, NAN, NAN};   // shooter GPS altitude at each shot (not in the packet)
 static uint32_t savedFlashUntil = 0;     // screen shows "SAVED A 612 m" until then
 static uint8_t savedFlashSlot = 0;
 static uint8_t lastSavedSeq = 0;         // rangeSeq of the last range saved by the MODE button
@@ -219,6 +221,9 @@ static void loadSettings() {
         else targets[i] = meridian::Target{};
         targets[i].slot = i;
     }
+    float z[meridian::kMaxTargets];
+    if (prefs.getBytes("tz", z, sizeof z) == sizeof z) for (uint8_t i = 0; i < meridian::kMaxTargets; ++i) targetAlt[i] = z[i];
+    else for (auto& a : targetAlt) a = NAN;
     prefs.end();
 }
 static void saveSettings() {
@@ -247,6 +252,7 @@ static void saveTargets() {
         meridian::encode_target(targets[i], b);
         prefs.putBytes(key, b, sizeof b);
     }
+    prefs.putBytes("tz", targetAlt, sizeof targetAlt);
     prefs.end();
 }
 
@@ -805,6 +811,7 @@ static bool saveTarget(uint8_t slot) {
     t.incline_deg = rangeAngValid ? rangePitch : 0;
     t.bearing_deg = rangeAngValid ? rangeBearing : 0;
     if (fx.valid) { t.lat_deg = fx.lat_deg; t.lon_deg = fx.lon_deg; }
+    targetAlt[slot] = fx.valid ? static_cast<float>(fx.alt_m) : NAN;
     t.utc = fx.utc ? fx.utc - (millis() - rangeAtMs) / 1000 : 0;   // roughly when the shot was taken
     nextTargetSlot = (slot + 1) % meridian::kMaxTargets;
     lastSavedSeq = rangeSeq;
@@ -813,13 +820,18 @@ static bool saveTarget(uint8_t slot) {
     savedFlashSlot = slot; savedFlashUntil = millis() + 3000;
     Serial.printf("target %c saved: %.1f m, incline %+.1f, bearing %.1f\n", meridian::target_letter(slot), t.range_m,
                   t.incline_deg, t.bearing_deg);
+    if (fx.valid && rangeAngValid) {
+        const geo::Point at = geo::locate(geo::Point{fx.lat_deg, fx.lon_deg, fx.alt_m}, t.range_m, t.incline_deg, t.bearing_deg);
+        Serial.printf("target %c at %.6f, %.6f, %.0f m%s\n", meridian::target_letter(slot), at.lat_deg, at.lon_deg, at.alt_m,
+                      (t.flags & meridian::kTargetTrueNorth) ? "" : " (magnetic bearing: set declination for a true position)");
+    }
     return true;
 }
 
 static void clearTargets(uint8_t slot) {
     for (uint8_t i = 0; i < meridian::kMaxTargets; ++i) {
         if (slot != 255 && slot != i) continue;
-        targets[i] = meridian::Target{}; targets[i].slot = i;
+        targets[i] = meridian::Target{}; targets[i].slot = i; targetAlt[i] = NAN;
         notifyTarget(i);
     }
     if (slot == 255) nextTargetSlot = 0;
@@ -1071,35 +1083,76 @@ static void drawSensorPage() {
     }
 }
 
+// Steering cue to saved target i from where the rifle points now (and where the shooter stands now, with GPS).
+static geo::Steer targetSteer(uint8_t i) {
+    const meridian::Target& t = targets[i];
+    if (!(t.flags & meridian::kTargetSaved) || !(t.flags & meridian::kTargetImu) || !angValid) return geo::Steer{};
+    const nmea::Fix& fx = nmeaParser.fix();
+    geo::Point from, here;
+    const bool haveFrom = t.flags & meridian::kTargetGps, haveHere = fx.valid;
+    if (haveHere) here = geo::Point{fx.lat_deg, fx.lon_deg, fx.alt_m};
+    if (haveFrom) from = geo::Point{t.lat_deg, t.lon_deg, std::isnan(targetAlt[i]) ? (haveHere ? fx.alt_m : 0.0) : targetAlt[i]};
+    return geo::steer(haveFrom && haveHere ? &from : nullptr, t.range_m, t.incline_deg, t.bearing_deg,
+                      haveFrom && haveHere ? &here : nullptr, ang.bearing_deg, ang.pitch_deg);
+}
+
+// One steering line, e.g. "  R 8.2 U 1.0  640m" or "  ON  640m".
+static void steerText(const geo::Steer& st, char* out, size_t n) {
+    if (st.on) { std::snprintf(out, n, "  ON  %.0fm", st.range_m); return; }
+    const double turn = std::round(st.turn_deg * 10) / 10, tilt = std::round(st.tilt_deg * 10) / 10;
+    std::snprintf(out, n, "  %c%.1f %c%.1f %.0fm", turn > 0 ? 'R' : turn < 0 ? 'L' : ' ', std::fabs(turn),
+                  tilt > 0 ? 'U' : tilt < 0 ? 'D' : ' ', std::fabs(tilt), st.range_m);
+}
+
+static bool g_targetPageFresh = true;   // the targets page needs a full redraw
+
 static void drawTargetPage() {
     static uint32_t last = 0;
+    static char shownLine[2 * meridian::kMaxTargets][28];
+    static uint16_t shownColor[2 * meridian::kMaxTargets];
     const uint32_t now = millis();
-    if (!screenDirty && now - last < 1000) return;
+    if (!screenDirty && now - last < 250) return;      // 4 Hz so the steering cue follows the rifle
     last = now;
-    tft.fillScreen(0x0000);
+    const bool full = screenDirty || g_targetPageFresh;
+    g_targetPageFresh = false;
+    if (full) {
+        tft.fillScreen(0x0000);
+        tft.setTextSize(2);
+        tft.setTextColor(0x07FF); tft.setCursor(0, 0); tft.print("TARGETS");
+        tft.setTextSize(1); tft.setTextColor(0x7BEF); tft.setCursor(0, 220);
+        tft.print("R/L turn U/D tilt deg. Save: RANGE+MODE");
+    }
     tft.setTextSize(2);
-    tft.setTextColor(0x07FF); tft.setCursor(0, 0); tft.print("TARGETS");
     for (uint8_t i = 0; i < meridian::kMaxTargets; ++i) {
         const meridian::Target& t = targets[i];
         char a[28], b[28];
+        uint16_t bColor = 0x7BEF;
         if (t.flags & meridian::kTargetSaved) {
-            std::snprintf(a, sizeof a, "%c %.0f m %+.1f", meridian::target_letter(i), t.range_m, t.incline_deg);
-            std::snprintf(b, sizeof b, "  BRG %03.0f%s%s", std::fmod(std::round(t.bearing_deg), 360.0),
-                          (t.flags & meridian::kTargetTrueNorth) ? "T" : "M", (t.flags & meridian::kTargetGps) ? " GPS" : "");
+            std::snprintf(a, sizeof a, "%c %.0f m %+.1f %03.0f%s", meridian::target_letter(i), t.range_m, t.incline_deg,
+                          std::fmod(std::round(t.bearing_deg), 360.0), (t.flags & meridian::kTargetTrueNorth) ? "T" : "M");
+            const geo::Steer st = targetSteer(i);
+            if (st.ok) { steerText(st, b, sizeof b); bColor = st.on ? 0x07E0 : 0xFFE0; }   // green on target, else yellow
+            else std::snprintf(b, sizeof b, "  no angles");
         } else {
             std::snprintf(a, sizeof a, "%c --", meridian::target_letter(i)); b[0] = 0;
         }
-        tft.setTextColor(0xFFFF); tft.setCursor(0, 30 + i * 56); tft.print(a);
-        tft.setTextColor(0x7BEF); tft.setCursor(0, 52 + i * 56); tft.print(b);
+        // Redraw only the lines that changed, so the 4 Hz cue doesn't flicker the whole screen.
+        const char* text[2] = {a, b};
+        const uint16_t color[2] = {0xFFFF, bColor};
+        for (int k = 0; k < 2; ++k) {
+            const int n = 2 * i + k, y = (k ? 52 : 30) + i * 56;
+            if (!full && color[k] == shownColor[n] && std::strcmp(text[k], shownLine[n]) == 0) continue;
+            if (!full) tft.fillRect(0, y, 240, 16, 0x0000);
+            tft.setTextColor(color[k]); tft.setCursor(0, y); tft.print(text[k]);
+            std::snprintf(shownLine[n], sizeof shownLine[n], "%s", text[k]); shownColor[n] = color[k];
+        }
     }
-    tft.setTextSize(1); tft.setTextColor(0x7BEF); tft.setCursor(0, 220);
-    tft.print("Save: RANGE, then MODE within 10 s");
 }
 
 static void drawScreen() {
     static uint8_t lastPage = 255;
     const bool force = screenDirty || page != lastPage;
-    if (page != lastPage) { tft.fillScreen(0x0000); shown = screen::Model{}; }
+    if (page != lastPage) { tft.fillScreen(0x0000); shown = screen::Model{}; g_targetPageFresh = true; }
     lastPage = page;
     if (page == 0) drawMainPage(force); else if (page == 1) drawTargetPage(); else drawSensorPage();
     screenDirty = false;

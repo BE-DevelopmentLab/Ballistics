@@ -9,6 +9,7 @@
 #include "nmea.h"
 #include "orientation.h"
 #include "screen.h"
+#include "geo.h"
 
 static int g_fail = 0, g_pass = 0;
 static void check(bool ok, const char* name, double got = 0, double want = 0) {
@@ -314,12 +315,63 @@ static void test_screen() {
     check(fits, "screen: lines fit 240 px at their text sizes");
 }
 
+// Reference points from GeographicLib (Geodesic.WGS84.Direct), the exact ellipsoid solution.
+static double geo_err_m(const geo::Point& p, double lat, double lon) {
+    const double dn = (p.lat_deg - lat) * 111132.0, de = (p.lon_deg - lon) * 111320.0 * std::cos(lat * geo::kDeg);
+    return std::hypot(dn, de);
+}
+static void test_geo() {
+    const geo::Point me{45.5, -111.75, 1500.0};
+    struct Ref { double az, s, lat, lon; } refs[] = {
+        {0, 1000, 45.50899753, -111.75000000}, {90, 1000, 45.49999928, -111.73720541},
+        {271.43, 844.4411345884677, 45.50018910, -111.76080095}, {45, 5000, 45.53180204, -111.70473882},
+    };
+    double worst = 0;
+    const geo::Point sea{45.5, -111.75, 0.0};          // the references run along the ellipsoid surface
+    for (const Ref& r : refs) worst = std::fmax(worst, geo_err_m(geo::locate(sea, r.s, 0, r.az), r.lat, r.lon));
+    const double sydney = geo_err_m(geo::locate(geo::Point{-33.9, 151.2, 0}, 3000, 0, 200), -33.92541473, 151.18890331);
+    check(worst < 0.05 && sydney < 0.05, "geo: laser locate within 5 cm of the exact ellipsoid out to 5 km", std::fmax(worst, sydney), 0.05);
+    const geo::Point t = geo::locate(me, 845.6, 3.0, 271.43);
+    // 1500 m up, the same angle covers about 0.2 m more ground than the surface reference.
+    check(geo_err_m(t, 45.50018910, -111.76080095) < 0.3, "geo: a shot uphill lands at its horizontal distance");
+    check(std::fabs(t.alt_m - (1500.0 + 845.6 * std::sin(3.0 * geo::kDeg) + 844.44 * 844.44 / (2 * 6371000.0))) < 0.01,
+          "geo: target height = shooter + range x sin(incline) + earth curvature", t.alt_m, 1544.30);
+    const geo::Aim a = geo::aim(me, t);
+    check(std::fabs(a.range_m - 845.6) < 0.05 && std::fabs(a.incline_deg - 3.0) < 0.005 && std::fabs(a.bearing_deg - 271.43) < 0.005,
+          "geo: aim() reverses locate()", a.range_m, 845.6);
+    const geo::Aim n = geo::aim(geo::Point{0.0, 179.999, 0}, geo::Point{0.0, -179.999, 0});
+    check(std::fabs(n.bearing_deg - 90) < 0.01 && std::fabs(n.horizontal_m - 222.6) < 0.5, "geo: aim across the date line");
+
+    // Steering: shooter still where the target was ranged, rifle 5 deg left and 1 deg low of it.
+    geo::Steer s = geo::steer(&me, 845.6, 3.0, 271.43, &me, 266.43, 2.0);
+    check(s.ok && s.from_gps && std::fabs(s.turn_deg - 5.0) < 0.01 && std::fabs(s.tilt_deg - 1.0) < 0.01 && !s.on,
+          "geo: steer says turn right 5, raise 1", s.turn_deg, 5.0);
+    s = geo::steer(&me, 845.6, 3.0, 271.43, &me, 271.0, 3.4);
+    check(s.on, "geo: within 1 deg both ways is ON");
+    s = geo::steer(&me, 845.6, 3.0, 2.0, &me, 358.0, 3.0);
+    check(std::fabs(s.turn_deg - 4.0) < 0.01, "geo: turn wraps through north (358 -> 2 = right 4)", s.turn_deg, 4.0);
+    // Shooter walks 100 m south after ranging a target 800 m due north: same bearing, a bit further, a bit lower angle.
+    const geo::Point south = geo::locate(me, 100, 0, 180);
+    s = geo::steer(&me, 800, 2.0, 0.0, &south, 0.0, 2.0);
+    check(std::fabs(s.range_m - 899.95) < 0.1 && std::fabs(geo::wrap180(s.bearing_deg)) < 0.01 && s.tilt_deg < -0.2 && std::fabs(s.moved_m - 100) < 0.1,
+          "geo: after walking 100 m back the cue uses GPS (range 900 m, lower angle)", s.range_m, 899.95);
+    // Shooter walks 200 m east: the target is now to the left.
+    const geo::Point east = geo::locate(me, 200, 0, 90);
+    s = geo::steer(&me, 800, 0.0, 0.0, &east, 0.0, 0.0);
+    check(std::fabs(s.turn_deg + 14.04) < 0.05 && std::fabs(s.range_m - 824.6) < 0.5, "geo: after moving 200 m east turn left 14 deg",
+          s.turn_deg, -14.04);
+    // No GPS: uses the saved angles as they are.
+    s = geo::steer(nullptr, 800, 2.0, 100.0, nullptr, 90.0, 2.0);
+    check(s.ok && !s.from_gps && std::fabs(s.turn_deg - 10) < 1e-9 && s.range_m == 800, "geo: without GPS the saved angles are used");
+}
+
 int main() {
     test_protocol();
     test_laser();
     test_nmea();
     test_orientation();
     test_screen();
+    test_geo();
     std::printf("core: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
